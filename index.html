@@ -651,8 +651,14 @@ const E = {
 };
 
 function leer(k,d){ try{const v=localStorage.getItem(k); return v?JSON.parse(v):d;}catch(e){return d;} }
-function guardar(k,v){ try{localStorage.setItem(k,JSON.stringify(v));}catch(e){} }
-function persistir(){ guardar(K.items,E.items); guardar(K.cat,E.cat); guardar(K.cola,E.cola); guardar(K.sync,E.sync); }
+function guardar(k,v){ try{localStorage.setItem(k,JSON.stringify(v)); return true;}catch(e){ return false; } }
+function persistir(){
+  // primero la lista de pendientes: es lo único que no se puede volver a bajar de la hoja
+  const ok=[guardar(K.cola,E.cola), guardar(K.items,E.items), guardar(K.cat,E.cat), guardar(K.sync,E.sync)].every(Boolean);
+  if(ok===!E.sinEspacio) return;
+  E.sinEspacio=!ok; pintarConexion();
+  if(!ok) setTimeout(()=>aviso("Sin espacio: no se guardó en este teléfono",{tono:"mal",ms:8000}),60);
+}
 const $ = s=>document.querySelector(s);
 const $$ = s=>Array.from(document.querySelectorAll(s));
 const esc = s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -737,41 +743,113 @@ function cerrarAviso(){ $("#aviso").classList.remove("on"); }
 /* ---------------- API ---------------- */
 async function api(accion,datos={}){
   if(!E.cfg.url) throw new Error("sin-config");
-  const r = await fetch(E.cfg.url,{
-    method:"POST", redirect:"follow",
-    headers:{"Content-Type":"text/plain;charset=utf-8"},
-    body: JSON.stringify({clave:E.cfg.clave, accion, datos})
-  });
-  const txt = await r.text();
+  if(!navigator.onLine) throw new Error("sin-red");
+  const corte=new AbortController(), reloj=setTimeout(()=>corte.abort(),30000);   // con mala señal no se queda cargando
+  let txt;
+  try{
+    const r = await fetch(E.cfg.url,{
+      method:"POST", redirect:"follow", signal:corte.signal,
+      headers:{"Content-Type":"text/plain;charset=utf-8"},
+      body: JSON.stringify({clave:E.cfg.clave, accion, datos})
+    });
+    txt = await r.text();
+  }catch(e){ throw new Error("sin-red"); }
+  finally{ clearTimeout(reloj); }
   let j; try{ j=JSON.parse(txt); }catch(e){ throw new Error("respuesta-invalida"); }
   if(!j.ok) throw new Error(j.error||"error");
   return j.datos;
 }
 
 /* ---------------- sincronización ---------------- */
-async function vaciarCola(){
-  if(!E.cola.length) return;
-  const pend=[...E.cola]; E.cola=[];
-  for(const op of pend){
+/* Todo cambio entra primero a la lista de pendientes (queda guardado aunque se cierre
+   la app) y sale de ella solo cuando Google lo confirma. Se envía de uno en uno. */
+let enviando=null;
+function vaciarCola(){
+  if(!enviando) enviando=enviarPendientes().finally(()=>{ enviando=null; pintarEstadoAjustes(); pintarConexion(); });
+  return enviando;
+}
+function encolar(op){ E.cola.push(op); persistir(); return vaciarCola(); }
+function quitarOp(op){ const i=E.cola.indexOf(op); if(i>=0) E.cola.splice(i,1); }
+
+/** Busca en la hoja algo que ya se había enviado pero cuya respuesta no llegó. */
+function yaEnHoja(lista,item){
+  const l=String(item.link||"").trim(), mismo=x=>x.tipo===item.tipo;
+  return lista.find(x=>x.id===item.id)
+    || lista.find(x=>mismo(x) && x.creado===item.creado)
+    || (l ? lista.find(x=>mismo(x) && String(x.link||"").trim()===l)
+          : lista.find(x=>mismo(x) && normal(x.titulo)===normal(item.titulo) && normal(x.subtitulo)===normal(item.subtitulo)));
+}
+
+/** Pone encima de una lista lo que todavía no se ha subido, para que no desaparezca de la pantalla. */
+function aplicarPendientes(lista){
+  let r=[...lista];
+  E.cola.forEach(o=>{
+    if(o.op==="crear"){
+      const x=yaEnHoja(r,o.item);
+      if(o.borrar) r=r.filter(y=>y!==x);
+      else if(!x) r.unshift(o.item);
+    }else if(o.op==="actualizar") r=r.map(x=>x.id===o.id?Object.assign({},x,o.cambios):x);
+    else if(o.op==="eliminar") r=r.filter(x=>x.id!==o.id);
+  });
+  return r;
+}
+
+/** El identificador temporal pasa a ser el real en todos lados. */
+function adoptar(viejo,real){
+  if(E.abierto===viejo) volcarFicha(viejo);
+  E.cola.forEach(o=>{ if(o.id===viejo) o.id=real.id; });
+  const i=E.items.findIndex(x=>x.id===viejo);
+  if(i>=0) E.items[i]=E.cola.filter(o=>o.op==="actualizar"&&o.id===real.id).reduce((x,o)=>Object.assign({},x,o.cambios),real);
+  persistir(); pintarTodo();
+  if(E.abierto===viejo) abrirFicha(real.id);
+}
+
+async function enviarPendientes(){
+  const fallidas=new Set();
+  let hoja=null;                               // copia de la hoja, solo para revisar reintentos
+  let op;
+  while((op=E.cola.find(o=>!fallidas.has(o)))){
+    const id=op.op==="crear"? op.item.id : op.id;
+    if(op.op!=="crear" && String(id).startsWith("tmp-")){
+      if(E.cola.some(o=>o.op==="crear"&&o.item.id===id)){ fallidas.add(op); continue; }
+      quitarOp(op); persistir(); continue;     // ya no hay nada a qué aplicarlo
+    }
     try{
+      const reintento = op.intentado!==false;
+      if(reintento) hoja = hoja || (await api("sincronizar")).items;
+      op.intentado=true; persistir();
       if(op.op==="crear"){
-        const viejoId = op.item.id;
-        const r = await api("crear",{item:op.item});
-        const i = E.items.findIndex(x=>x.id===viejoId);
-        if(i>=0) E.items[i]=r.item;
-        // lo que se editó sin conexión apuntaba al id temporal: se reapunta al real
-        const real = r.item.id;
-        pend.forEach(o=>{ if(o.id===viejoId) o.id=real; });
-        E.cola.forEach(o=>{ if(o.id===viejoId) o.id=real; });
-      } else if(op.op==="actualizar"){
-        if(String(op.id).startsWith("tmp-")){ E.cola.push(op); continue; }
-        await api("actualizar",{id:op.id,cambios:op.cambios});
-      } else if(op.op==="eliminar"){
-        if(!String(op.id).startsWith("tmp-")) await api("eliminar",{id:op.id});
+        let real = reintento? yaEnHoja(hoja,op.item) : null;
+        const nuevo = !real;
+        if(nuevo){
+          if(op.borrar){ quitarOp(op); persistir(); continue; }
+          real=(await api("crear",{item:op.item})).item;
+          if(hoja) hoja.push(real);
+        }
+        quitarOp(op); op.realId=real.id;
+        if(op.borrar) E.cola.push({op:"eliminar",id:real.id,intentado:false});   // se borró mientras se enviaba
+        adoptar(op.item.id,real);
+        if(!op.borrar && nuevo && (real.link || real.tipo==="pelicula" || real.tipo==="serie"))
+          setTimeout(()=>enriquecer(real.id,!real.link),0);
+      }else{
+        if(!(reintento && !hoja.some(x=>x.id===op.id)))       // ya no está en la hoja: no hay qué enviar
+          await api(op.op, op.op==="actualizar"? {id:op.id,cambios:op.cambios} : {id:op.id});
+        quitarOp(op); persistir();
       }
-    }catch(err){ E.cola.push(op); }
+    }catch(err){
+      persistir();
+      if(err.message==="sin-red"||err.message==="respuesta-invalida") break;   // se reintenta después, en el mismo orden
+      fallidas.add(op);
+    }
   }
-  persistir();
+}
+
+/** Algo marcado como temporal sin su pendiente (versiones anteriores podían perderlo): se vuelve a encolar. */
+function rescatar(){
+  E.items.forEach(it=>{
+    if(String(it.id).startsWith("tmp-") && !E.cola.some(o=>o.op==="crear"&&o.item.id===it.id))
+      E.cola.push({op:"crear",item:it});
+  });
 }
 
 async function sincronizar({silencio=false}={}){
@@ -779,11 +857,12 @@ async function sincronizar({silencio=false}={}){
   if(E.ocupado) return false;
   E.ocupado=true; pintarEstadoAjustes();
   try{
+    rescatar();
     await vaciarCola();
     const d = await api("sincronizar");
-    E.items = d.items; E.cat = d.catalogos||E.cat; E.sync = ahora();
+    E.items = aplicarPendientes(d.items); E.cat = d.catalogos||E.cat; E.sync = ahora();
     persistir(); migrarEstados(); pintarTodo();
-    if(!silencio) aviso("Todo al día");
+    if(!silencio) aviso(E.cola.length? `Quedan ${E.cola.length} cambio(s) por enviar` : "Todo al día",{tono:E.cola.length?"info":"ok"});
     return true;
   }catch(err){
     if(!silencio) aviso(mensajeError(err),{tono:"mal",ms:4500});
@@ -796,7 +875,7 @@ function mensajeError(err){
   if(m==="sin-config") return "Falta pegar la dirección del script en index.html.";
   if(m==="clave") return "La clave no coincide con la del script.";
   if(m==="respuesta-invalida") return "El script respondió algo inesperado. Revisa que esté publicado para «Cualquier persona».";
-  if(m.includes("Failed to fetch")||m.includes("NetworkError")) return "Sin conexión con el script. Los cambios quedan guardados aquí.";
+  if(m==="sin-red"||m.includes("Failed to fetch")||m.includes("NetworkError")||m.includes("Load failed")) return "Sin conexión con el script. Los cambios quedan guardados aquí.";
   return "No se pudo completar: "+m;
 }
 
@@ -818,20 +897,16 @@ async function crear(tipo,datos){
     return null;
   }
   const item = nuevoItem(tipo,datos);
-  E.items.unshift(item); persistir(); pintarTodo();
+  E.items.unshift(item);
+  const op={op:"crear",item,intentado:false};
+  E.cola.push(op); persistir(); pintarTodo();
   aprenderCatalogo(item);
-  try{
-    const r = await api("crear",{item});
-    const i=E.items.findIndex(x=>x.id===item.id);
-    if(i>=0) E.items[i]=r.item;
-    persistir(); pintarTodo();
-    if(r.item.link) enriquecer(r.item.id,false);
-    else if(item.tipo==="pelicula"||item.tipo==="serie") enriquecer(r.item.id,true);
-  }catch(err){
-    E.cola.push({op:"crear",item}); persistir(); pintarEstadoAjustes(); pintarConexion();
-    aviso("Guardado aquí. Se enviará al reconectar.",{tono:"info"});
-  }
-  return item;
+  await vaciarCola();
+  if(E.cola.includes(op)) await vaciarCola();   // entró justo cuando terminaba otra tanda
+  const pendiente = E.cola.includes(op);
+  if(pendiente && !E.sinEspacio) aviso("Guardado aquí. Se enviará al reconectar.",{tono:"info"});
+  const real = E.items.find(x=>x.id===(op.realId||item.id)) || item;
+  return Object.assign({},real,{enEspera:pendiente});
 }
 
 function buscarDuplicado(tipo,d){
@@ -850,29 +925,38 @@ async function actualizar(id,cambios){
   const i=E.items.findIndex(x=>x.id===id); if(i<0) return;
   cambios.actualizado=ahora();
   E.items[i]=Object.assign({},E.items[i],cambios);
-  persistir(); pintarTodo(); aprenderCatalogo(E.items[i]);
-  try{ await api("actualizar",{id,cambios}); }
-  catch(err){ E.cola.push({op:"actualizar",id,cambios}); persistir(); pintarEstadoAjustes(); pintarConexion(); }
+  const envio=encolar({op:"actualizar",id,cambios,intentado:false});
+  pintarTodo(); aprenderCatalogo(E.items[i]);
+  await envio;
 }
 
 async function eliminar(id){
   E.items=E.items.filter(x=>x.id!==id);
-  if(String(id).startsWith("tmp-")){           // nunca llegó a la hoja: basta con olvidarlo
-    E.cola=E.cola.filter(o=> (o.item? o.item.id : o.id) !== id);
-    persistir(); pintarTodo(); pintarConexion(); return;
+  if(String(id).startsWith("tmp-")){
+    const alta=E.cola.find(o=>o.op==="crear"&&o.item.id===id);
+    E.cola=E.cola.filter(o=>o===alta || o.id!==id);
+    if(alta){
+      if(alta.intentado===false) quitarOp(alta);   // nunca salió del teléfono: basta con olvidarlo
+      else alta.borrar=true;                       // quizá Google ya lo recibió: se revisa y se borra allá
+    }
+    persistir(); pintarTodo(); await vaciarCola(); return;
   }
-  persistir(); pintarTodo();
-  try{ await api("eliminar",{id}); }
-  catch(err){ E.cola.push({op:"eliminar",id}); persistir(); pintarEstadoAjustes(); pintarConexion(); }
+  const envio=encolar({op:"eliminar",id,intentado:false});
+  pintarTodo(); await envio;
 }
 
 async function enriquecer(id,callado){
-  const it=E.items.find(x=>x.id===id); if(!it||String(id).startsWith("tmp-")) return;
+  const it=E.items.find(x=>x.id===id); if(!it) return;
+  if(String(id).startsWith("tmp-")){
+    if(!callado) aviso("Primero tiene que subirse. Necesitas internet.",{tono:"info"});
+    return;
+  }
   ENRIQUECIENDO.add(id); pintarInicio(); pintarBiblioteca();
   try{
+    await vaciarCola();
     const r=await api("enriquecer",{id});
     const i=E.items.findIndex(x=>x.id===id);
-    if(i>=0 && r.item){ E.items[i]=r.item; persistir(); pintarTodo(); if(E.abierto===id) abrirFicha(id); }
+    if(i>=0 && r.item){ E.items[i]=aplicarPendientes([r.item])[0]||r.item; persistir(); pintarTodo(); if(E.abierto===id) abrirFicha(id); }
     if(!callado){
       if(r.cambio) aviso("Datos completados");
       else aviso("No encontré datos de ese link",{tono:"info",accion:"Revisar",ms:6000,alHacer:()=>{
@@ -1127,8 +1211,9 @@ function pintarConexion(){
   const c=$("#conexion"); if(!c) return;
   const sinRed = !navigator.onLine;
   const n = E.cola.length;
-  if(!sinRed && !n){ c.classList.add("hide"); return; }
+  if(!sinRed && !n && !E.sinEspacio){ c.classList.add("hide"); return; }
   c.classList.remove("hide");
+  if(E.sinEspacio){ c.innerHTML=`<i></i><span><b>Sin espacio en este teléfono.</b> Lo nuevo puede perderse al cerrar la app.</span>`; return; }
   c.innerHTML = (sinRed
     ? `<i></i><span><b>Sin conexión.</b> Puedes seguir guardando${n?`: ${n} cambio${n>1?"s":""} en espera`:""}.</span>`
     : `<i></i><span><b>${n} cambio${n>1?"s":""} por enviar.</b></span>`)
@@ -1286,6 +1371,7 @@ async function guardarRapido(){
   if(tipo==="album" && link && /[?&]i=\d|open\.spotify\.com\/track|\/song\//i.test(link)) d.formato="Canción";
   const it=await crear(tipo,d);
   if(!it) return;
+  if(it.enEspera || E.sinEspacio) return;       // ya se avisó que quedó solo aquí
   if(link) aviso("Guardado · buscando portada y datos…",{tono:"info",ms:2600});
   else aviso("Guardado",{accion:"Completar",alHacer:()=>abrirFicha(it.id)});
 }
@@ -1393,9 +1479,13 @@ function abrirFicha(id){
   if(ev) ev.addEventListener("change",()=>{ actualizar(id,{visto:ev.value}); abrirFicha(id); });
   const fav=h.querySelector("#a-fav");
   if(fav) fav.onclick=()=>{ const v=!E.items.find(x=>x.id===id).favorito; actualizar(id,{favorito:v}); abrirFicha(id); };
-  const ab=h.querySelector("#a-abrir"); if(ab) ab.onclick=()=>window.open(it.link,"_blank","noopener");
+  const ab=h.querySelector("#a-abrir");
+  if(ab) ab.onclick=()=>{
+    if(!navigator.onLine){ aviso("Para abrir el link necesitas internet",{tono:"info"}); return; }
+    window.open(it.link,"_blank","noopener");
+  };
   const en=h.querySelector("#a-enriquecer");
-  if(en) en.onclick=async()=>{ en.disabled=true; en.style.opacity=".5"; await enriquecer(id,false); };
+  if(en) en.onclick=async()=>{ en.disabled=true; en.style.opacity=".5"; await enriquecer(id,false); en.disabled=false; en.style.opacity=""; };
   const bd=h.querySelector("#a-bandera");
   if(bd) bd.onclick=()=>{ const v=!E.items.find(x=>x.id===id).bandera; actualizar(id,{bandera:v}); abrirFicha(id); };
   h.querySelectorAll("#f-cal button").forEach(b=>b.onclick=()=>{ actualizar(id,{calificacion:+b.dataset.cal}); abrirFicha(id); });
@@ -1448,7 +1538,7 @@ async function importar(file){
       if(!raw||!raw.tipo||!TIPOS[raw.tipo]) continue;
       if(buscarDuplicado(raw.tipo,raw)) continue;
       const it=nuevoItem(raw.tipo,Object.assign({},raw,{id:idTmp()}));
-      E.items.unshift(it); E.cola.push({op:"crear",item:it}); n++;
+      E.items.unshift(it); E.cola.push({op:"crear",item:it,intentado:false}); n++;
     }
     persistir(); pintarTodo();
     aviso(n?`${n} elementos importados. Sincronizando…`:"Todo eso ya lo tenías",{tono:n?"ok":"info"});
@@ -1577,7 +1667,11 @@ $("#b-probar").onclick=async()=>{
     out.textContent=JSON.stringify(r,null,1);
   }catch(err){ out.textContent="No se pudo: "+mensajeError(err); }
 };
-$("#b-salir").onclick=()=>{
+$("#b-salir").onclick=async()=>{
+  // sin poder bajar la hoja, borrar la copia dejaría el teléfono vacío
+  try{ await vaciarCola(); await api("sincronizar"); }
+  catch(err){ aviso("Sin conexión: no se borró nada",{tono:"mal",ms:5000}); return; }
+  if(E.cola.length){ aviso("Hay cambios sin subir: no se borró nada",{tono:"mal",ms:5000}); return; }
   if(!confirm("Se borra la copia local de este dispositivo y se vuelve a bajar todo de tu hoja. Tu hoja no se toca.")) return;
   [K.cfg,K.items,K.cat,K.cola,K.sync].forEach(k=>localStorage.removeItem(k));
   location.reload();

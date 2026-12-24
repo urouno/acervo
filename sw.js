@@ -2,9 +2,9 @@
     Guarda la app para abrirla sin conexión y conserva las portadas ya vistas.
     Nunca toca las llamadas al Apps Script: esas son POST y pasan de largo.  */
 
-const VERSION = 'acervo-1.2';
+const VERSION = 'acervo-1.3';
 const CONCHA  = VERSION + '-app';
-const FOTOS   = VERSION + '-img';
+const FOTOS   = 'acervo-img';          // sin número: las portadas sobreviven a las actualizaciones
 const TOPE_FOTOS = 160;
 
 const BASE = new URL('./', self.location).pathname;
@@ -12,8 +12,9 @@ const BASE = new URL('./', self.location).pathname;
 self.addEventListener('install', e => {
   e.waitUntil(
     caches.open(CONCHA)
-      .then(c => c.addAll([BASE, BASE + 'index.html', BASE + 'icono.png', BASE + 'icono-512.png']))
-      .catch(() => {})
+      // si algo no baja, la instalación falla y sigue mandando la copia anterior, que sí sirve
+      .then(c => c.addAll([BASE, BASE + 'index.html', BASE + 'icono.png', BASE + 'icono-512.png']
+        .map(u => new Request(u, { cache: 'reload' }))))
       .then(() => self.skipWaiting())
   );
 });
@@ -21,10 +22,23 @@ self.addEventListener('install', e => {
 self.addEventListener('activate', e => {
   e.waitUntil(
     caches.keys()
-      .then(ks => Promise.all(ks.filter(k => k.indexOf(VERSION) !== 0).map(k => caches.delete(k))))
+      // solo las propias: las demás apps de urouno.github.io comparten este espacio
+      .then(ks => ks.filter(k => k.startsWith('acervo-') && k !== CONCHA && k !== FOTOS))
+      .then(viejas => mudarFotos(viejas.filter(k => k.endsWith('-img')))
+        .then(() => Promise.all(viejas.map(k => caches.delete(k))))
+        .catch(() => {}))
       .then(() => self.clients.claim())
   );
 });
+
+/** Pasa las portadas de las copias con número de versión a la definitiva. */
+async function mudarFotos(nombres) {
+  const destino = await caches.open(FOTOS);
+  for (const nombre of nombres) {
+    const origen = await caches.open(nombre);
+    for (const req of await origen.keys()) await destino.put(req, await origen.match(req));
+  }
+}
 
 self.addEventListener('message', e => {
   if (e.data === 'actualizar') self.skipWaiting();
@@ -43,26 +57,21 @@ self.addEventListener('fetch', e => {
 
 /** La app: red si la hay (para recibir actualizaciones), caché si no. */
 function redPrimero(req) {
-  return new Promise(resolve => {
-    let resuelto = false;
-    const alCache = () => {
-      if (resuelto) return;
-      resuelto = true;
-      caches.match(BASE + 'index.html')
-        .then(r => r || caches.match(BASE))
-        .then(r => resolve(r || respuestaSinRed()))
-        .catch(() => resolve(respuestaSinRed()));
-    };
-    const reloj = setTimeout(alCache, 3500);            // red lenta = caché
+  const ruta = new URL(req.url).pathname;
+  const esLaApp = ruta === BASE || ruta === BASE + 'index.html';
+  const copia = () => caches.open(CONCHA)
+    .then(c => c.match(BASE + 'index.html').then(r => r || c.match(BASE)));
 
-    fetch(req).then(res => {
-      clearTimeout(reloj);
-      if (resuelto) return;
-      resuelto = true;
-      caches.open(CONCHA).then(c => c.put(BASE + 'index.html', res.clone())).catch(() => {});
-      resolve(res);
-    }).catch(() => { clearTimeout(reloj); alCache(); });
-  });
+  const red = fetch(req).then(res => {
+    if (esLaApp && res.ok) {
+      const nueva = res.clone();
+      caches.open(CONCHA).then(c => c.put(BASE + 'index.html', nueva)).catch(() => {});
+    }
+    return res.ok || !esLaApp ? res : copia().then(r => r || res);   // un error del servidor no tapa la copia
+  }).catch(() => copia().then(r => r || respuestaSinRed()));
+
+  const lenta = new Promise(resolve => setTimeout(() => copia().then(r => r && resolve(r)), 3500));
+  return Promise.race([red, lenta]);                                  // red lenta = copia guardada
 }
 
 /** Archivos propios: caché primero, y se refresca por detrás. */
