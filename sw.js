@@ -2,7 +2,7 @@
     Guarda la app para abrirla sin conexión y conserva las portadas ya vistas.
     Nunca toca las llamadas al Apps Script: esas son POST y pasan de largo.  */
 
-const VERSION = 'acervo-1.3';
+const VERSION = 'acervo-1.4';
 const CONCHA  = VERSION + '-app';
 const FOTOS   = 'acervo-img';          // sin número: las portadas sobreviven a las actualizaciones
 const TOPE_FOTOS = 160;

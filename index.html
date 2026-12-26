@@ -502,6 +502,7 @@ body.con-hoja #aviso.on{transform:translate(-50%,0)}
       <div class="dato"><span>Cambios sin enviar</span><b id="d-cola">0</b></div>
       <div class="dato"><span>En el archivo</span><b id="d-arch">0</b></div>
       <button class="btn" id="b-sync"><svg class="ic" style="width:17px;height:17px"><use href="#i-sync"/></svg>Sincronizar ahora</button>
+      <button class="btn" id="b-clave">Escribir o cambiar la clave</button>
       <button class="btn" id="b-respaldo">Crear respaldo en la hoja</button>
       <button class="btn" id="b-exportar">Exportar a archivo JSON</button>
       <button class="btn" id="b-importar">Importar desde archivo JSON</button>
@@ -519,7 +520,7 @@ body.con-hoja #aviso.on{transform:translate(-50%,0)}
     <div class="bloque">
       <h2>Acervo</h2>
       <p>Biblioteca personal de música, películas, series y contenido guardado.<br>Interfaz en GitHub Pages · datos en Google Sheets.</p>
-      <div class="dato"><span>Versión</span><b>1.1</b></div>
+      <div class="dato"><span>Versión</span><b>1.4</b></div>
       <div class="dato"><span>Funciona sin conexión</span><b id="d-sw">—</b></div>
       <button class="btn" id="b-actualizar">Buscar una versión nueva</button>
       <button class="btn peligro" id="b-salir">Volver a bajar todo desde la hoja</button>
@@ -551,6 +552,17 @@ body.con-hoja #aviso.on{transform:translate(-50%,0)}
 
 <div class="hoja" id="hoja-ficha" role="dialog" aria-label="Ficha del elemento"></div>
 
+<div class="hoja" id="hoja-clave" role="dialog" aria-label="Escribir la clave">
+  <div class="asa"></div>
+  <h3>Escribe tu clave</h3>
+  <p class="sub">La misma que pusiste en tu Apps Script. Se guarda solo en este dispositivo.</p>
+  <div class="campos"><input id="k-clave" type="password" placeholder="Clave" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="go"></div>
+  <button class="chip" id="k-ver" type="button" style="margin-bottom:12px">Ver lo que escribo</button>
+  <p class="pista" id="k-error" role="alert"></p>
+  <button class="btn pri" id="b-clave-ok">Entrar</button>
+  <button class="btn" id="b-clave-no" style="margin-top:8px">Ahora no</button>
+</div>
+
 <div id="aviso"><i class="pt"></i><span id="aviso-txt"></span><button id="aviso-btn" class="hide"></button></div>
 <script>
 "use strict";
@@ -558,16 +570,12 @@ body.con-hoja #aviso.on{transform:translate(-50%,0)}
 /* ============================================================
    ACERVO · biblioteca personal
 
-   ↓↓↓  LO ÚNICO QUE TIENES QUE EDITAR  ↓↓↓
-   Pega aquí la dirección que termina en /exec de tu Apps Script
-   y la clave que pusiste al instalarlo. Después ya no se te
-   vuelve a pedir nada en ningún dispositivo.
+   SCRIPT_URL es la dirección que termina en /exec de tu Apps Script.
+   La clave NO se escribe aquí: este archivo es público. La app la pide
+   una vez en cada dispositivo y la guarda solo ahí.
    ============================================================ */
 
-const SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwTCwg0f5OzeDHbKhQWw9mvjxbd_m5_1XRHOlYTwWGjZRfhu5XE7Il7Ox_fbtWGTxJAyg/exec";   // https://script.google.com/macros/s/..../exec
-const CLAVE      = "2022";   // la misma que escribiste en Codigo.gs
-
-/* ↑↑↑  DE AQUÍ PARA ABAJO NO HACE FALTA TOCAR NADA  ↑↑↑ */
+const SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwTCwg0f5OzeDHbKhQWw9mvjxbd_m5_1XRHOlYTwWGjZRfhu5XE7Il7Ox_fbtWGTxJAyg/exec";
 
 const TIPOS = {
   album: {
@@ -641,7 +649,7 @@ const CAMPOS = ["id","tipo","titulo","subtitulo","estado","link","imagen","anio"
 const K = {cfg:"acervo.cfg", items:"acervo.items", cat:"acervo.cat", cola:"acervo.cola", sync:"acervo.sync"};
 
 const E = {
-  cfg:   {url:SCRIPT_URL.trim(), clave:CLAVE},
+  cfg:   {url:SCRIPT_URL.trim(), clave:""},
   items: leer(K.items, []),
   cat:   leer(K.cat,   {categoria:[],genero:[],plataforma:[],etiqueta:[]}),
   cola:  leer(K.cola,  []),
@@ -652,6 +660,7 @@ const E = {
 
 function leer(k,d){ try{const v=localStorage.getItem(k); return v?JSON.parse(v):d;}catch(e){return d;} }
 function guardar(k,v){ try{localStorage.setItem(k,JSON.stringify(v)); return true;}catch(e){ return false; } }
+E.cfg.clave=String((leer(K.cfg,null)||{}).clave||"");
 function persistir(){
   // primero la lista de pendientes: es lo único que no se puede volver a bajar de la hoja
   const ok=[guardar(K.cola,E.cola), guardar(K.items,E.items), guardar(K.cat,E.cat), guardar(K.sync,E.sync)].every(Boolean);
@@ -743,6 +752,7 @@ function cerrarAviso(){ $("#aviso").classList.remove("on"); }
 /* ---------------- API ---------------- */
 async function api(accion,datos={}){
   if(!E.cfg.url) throw new Error("sin-config");
+  if(!E.cfg.clave) throw new Error("sin-clave");
   if(!navigator.onLine) throw new Error("sin-red");
   const corte=new AbortController(), reloj=setTimeout(()=>corte.abort(),30000);   // con mala señal no se queda cargando
   let txt;
@@ -805,6 +815,7 @@ function adoptar(viejo,real){
 }
 
 async function enviarPendientes(){
+  if(!E.cfg.clave) return;                     // los pendientes esperan a que se escriba
   const fallidas=new Set();
   let hoja=null;                               // copia de la hoja, solo para revisar reintentos
   let op;
@@ -838,7 +849,7 @@ async function enviarPendientes(){
       }
     }catch(err){
       persistir();
-      if(err.message==="sin-red"||err.message==="respuesta-invalida") break;   // se reintenta después, en el mismo orden
+      if(["sin-red","respuesta-invalida","clave","sin-clave"].includes(err.message)) break;   // se reintenta después, en el mismo orden
       fallidas.add(op);
     }
   }
@@ -865,7 +876,11 @@ async function sincronizar({silencio=false}={}){
     if(!silencio) aviso(E.cola.length? `Quedan ${E.cola.length} cambio(s) por enviar` : "Todo al día",{tono:E.cola.length?"info":"ok"});
     return true;
   }catch(err){
-    if(!silencio) aviso(mensajeError(err),{tono:"mal",ms:4500});
+    if(err.message==="clave"||err.message==="sin-clave"){
+      // al abrir se muestra sola una vez; después solo un aviso, para no interrumpir
+      if(!silencio || (err.message==="clave" && !E.clavePedida && !$(".hoja.on"))) pedirClave(mensajeError(err));
+      else if(err.message==="clave") aviso(mensajeError(err),{tono:"mal",ms:8000,accion:"Escribirla",alHacer:()=>pedirClave()});
+    }else if(!silencio) aviso(mensajeError(err),{tono:"mal",ms:4500});
     return false;
   }finally{ E.ocupado=false; pintarEstadoAjustes(); pintarConexion(); }
 }
@@ -873,7 +888,8 @@ async function sincronizar({silencio=false}={}){
 function mensajeError(err){
   const m=String(err&&err.message||err);
   if(m==="sin-config") return "Falta pegar la dirección del script en index.html.";
-  if(m==="clave") return "La clave no coincide con la del script.";
+  if(m==="clave") return "La clave no es correcta.";
+  if(m==="sin-clave") return "Falta escribir la clave.";
   if(m==="respuesta-invalida") return "El script respondió algo inesperado. Revisa que esté publicado para «Cualquier persona».";
   if(m==="sin-red"||m.includes("Failed to fetch")||m.includes("NetworkError")||m.includes("Load failed")) return "Sin conexión con el script. Los cambios quedan guardados aquí.";
   return "No se pudo completar: "+m;
@@ -904,7 +920,7 @@ async function crear(tipo,datos){
   await vaciarCola();
   if(E.cola.includes(op)) await vaciarCola();   // entró justo cuando terminaba otra tanda
   const pendiente = E.cola.includes(op);
-  if(pendiente && !E.sinEspacio) aviso("Guardado aquí. Se enviará al reconectar.",{tono:"info"});
+  if(pendiente && !E.sinEspacio) aviso(E.cfg.clave?"Guardado aquí. Se enviará al reconectar.":"Guardado aquí. Se enviará cuando escribas la clave.",{tono:"info"});
   const real = E.items.find(x=>x.id===(op.realId||item.id)) || item;
   return Object.assign({},real,{enEspera:pendiente});
 }
@@ -1201,9 +1217,9 @@ function pintarEstadoAjustes(){
     : (navigator.serviceWorker.controller ? "Sí" : "Al reabrir");
   $("#d-sync").textContent=E.sync? fFecha(E.sync.slice(0,10))+" "+new Date(E.sync).toTimeString().slice(0,5) : "Nunca";
   const e=$("#c-estado"); if(!e) return;
-  const con = !!E.cfg.url;
+  const con = !!E.cfg.url && !!E.cfg.clave;
   e.innerHTML=`<div class="estado-linea"><i style="background:${E.ocupado?"var(--amber)":con?"var(--ok)":"var(--ash2)"}"></i>
-    ${E.ocupado?"Sincronizando…":con?"Conectado a tu hoja":"Falta la dirección del script en index.html"}</div>`
+    ${E.ocupado?"Sincronizando…":con?"Conectado a tu hoja":E.cfg.url?"Falta escribir la clave":"Falta la dirección del script en index.html"}</div>`
     + (E.cola.length?`<div class="estado-linea"><i style="background:var(--amber)"></i>${E.cola.length} cambio(s) esperando enviarse</div>`:"");
 }
 
@@ -1240,6 +1256,34 @@ function cerrarHojas(){
   document.body.classList.remove("con-hoja");
   E.abierto=null;
 }
+
+/* --------- la clave: se pide una vez y vive solo en este dispositivo --------- */
+function pedirClave(error){
+  cerrarHojas(); E.clavePedida=true;
+  $("#k-clave").value="";
+  $("#k-error").textContent=error==="Falta escribir la clave."?"":(error||"");
+  abrirHoja("#hoja-clave");
+}
+async function probarClave(){
+  const nueva=$("#k-clave").value.trim(), boton=$("#b-clave-ok"), out=$("#k-error");
+  if(!nueva){ out.textContent="Escribe la clave."; return; }
+  const antes=E.cfg.clave;
+  E.cfg.clave=nueva; boton.disabled=true; out.textContent="Comprobando…";
+  let error=null;
+  try{ await api("sincronizar"); }catch(err){ error=err; }
+  boton.disabled=false;
+  if(error && error.message==="clave"){ E.cfg.clave=antes; out.textContent=mensajeError(error); return; }
+  const quedo=guardar(K.cfg,{clave:nueva});
+  cerrarHojas(); pintarTodo();
+  if(!quedo) aviso("Sin espacio: la clave se pedirá otra vez al abrir",{tono:"mal",ms:6000});
+  else if(error) aviso("Clave guardada. "+mensajeError(error),{tono:"info",ms:5000});
+  if(!error) await sincronizar({silencio:!quedo});
+}
+$("#b-clave").onclick=()=>pedirClave();
+$("#b-clave-ok").onclick=probarClave;
+$("#b-clave-no").onclick=cerrarHojas;
+$("#k-clave").onkeydown=e=>{ if(e.key==="Enter") probarClave(); };
+$("#k-ver").onclick=()=>{ const c=$("#k-clave"); c.type=c.type==="password"?"text":"password"; };
 
 /* --------- captura rápida: el link primero --------- */
 const CAPTURA = {
@@ -1670,10 +1714,10 @@ $("#b-probar").onclick=async()=>{
 $("#b-salir").onclick=async()=>{
   // sin poder bajar la hoja, borrar la copia dejaría el teléfono vacío
   try{ await vaciarCola(); await api("sincronizar"); }
-  catch(err){ aviso("Sin conexión: no se borró nada",{tono:"mal",ms:5000}); return; }
+  catch(err){ aviso(mensajeError(err)+" No se borró nada.",{tono:"mal",ms:5000}); return; }
   if(E.cola.length){ aviso("Hay cambios sin subir: no se borró nada",{tono:"mal",ms:5000}); return; }
   if(!confirm("Se borra la copia local de este dispositivo y se vuelve a bajar todo de tu hoja. Tu hoja no se toca.")) return;
-  [K.cfg,K.items,K.cat,K.cola,K.sync].forEach(k=>localStorage.removeItem(k));
+  [K.items,K.cat,K.cola,K.sync].forEach(k=>localStorage.removeItem(k));
   location.reload();
 };
 
@@ -1713,7 +1757,8 @@ pintarListas();
 migrarEstados();
 pintarTodo();
 pintarConexion();
-if(E.cfg.url) sincronizar({silencio:true});
+if(E.cfg.url && !E.cfg.clave) pedirClave();
+else if(E.cfg.url) sincronizar({silencio:true});
 else aviso("Falta pegar la dirección del script en index.html",{tono:"mal",ms:12000});
 </script>
 </body>
